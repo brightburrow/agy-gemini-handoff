@@ -35,6 +35,7 @@ from .cdp import (
     notify_macos,
     open_or_reuse_tab,
     prune_duplicate_zombie_tabs,
+    verify_cdp_profile,
 )
 from .constants import (
     DEFAULT_SELECTORS,
@@ -52,28 +53,14 @@ from .constants import (
 from .prompts import build_role_prompt
 from .security import (
     SecurityError,
-    check_workspace_containment,
     ensure_private_dir,
-    is_sensitive_path,
     load_allowed_roots_from_env,
     scan_outbound_bundle,
     validate_outbound_file,
+    validate_output_file,
     write_private_text,
 )
-from .store import LockedJsonStore, resolve_session_key, safe_slug
-
-
-def _validate_out_file(out_file: Path, allowed_roots: Sequence[Path]) -> Path:
-    """Ensure out_file is not a sensitive/hook path and stays inside allowed_roots if set."""
-    reason = is_sensitive_path(out_file)
-    if reason:
-        raise SecurityError(f"Refusing to write out_file: {reason}")
-    norm = str(out_file).replace("\\", "/").lower()
-    if "/.git/" in norm or norm.endswith("/.zshrc") or norm.endswith("/.bashrc") or norm.endswith("/.profile"):
-        raise SecurityError(f"Refusing to write out_file to protected path: '{out_file}'")
-    if allowed_roots:
-        check_workspace_containment(out_file.parent, allowed_roots=allowed_roots)
-    return out_file
+from .store import LockedJsonStore, SessionExecutionLock, resolve_session_key, safe_slug
 
 
 @dataclass
@@ -114,10 +101,11 @@ def run_doctor(
     *,
     launch: bool = False,
 ) -> Dict[str, Any]:
-    """Check Chrome binary, isolated CDP port, Gemini Web auth/CAPTCHA status, and sessions."""
+    """Check Chrome binary, isolated CDP port & profile ownership, sign-in status, and sessions."""
     conf = cfg or load_user_config()
     port = int(conf["port"])
     profile_dir = Path(str(conf["profile_dir"]))
+    verify_profile = bool(conf.get("verify_cdp_profile", True))
     chrome_bin = find_chrome_binary()
     store = _sessions_store(conf)
     sessions = store.list_all()
@@ -129,6 +117,7 @@ def run_doctor(
         "profile_dir": str(profile_dir),
         "data_dir": str(conf["data_dir"]),
         "cdp_listening": False,
+        "profile_verified": False,
         "signed_in": False,
         "captcha_detected": None,
         "active_model": "",
@@ -139,8 +128,11 @@ def run_doctor(
 
     if launch:
         try:
-            version_info = ensure_isolated_chrome(port, profile_dir, auto_launch=True)
+            version_info = ensure_isolated_chrome(
+                port, profile_dir, auto_launch=True, verify_profile=verify_profile
+            )
             report["cdp_listening"] = True
+            report["profile_verified"] = verify_profile
             report["browser"] = version_info.get("Browser", "")
         except CDPError as exc:
             report["message"] = str(exc)
@@ -157,6 +149,13 @@ def run_doctor(
                 "Run `python3 scripts/gemini_handoff.py doctor --launch` to start it and sign into Gemini Web once."
             )
             return report
+        if verify_profile:
+            try:
+                verify_cdp_profile(port, profile_dir)
+                report["profile_verified"] = True
+            except CDPError as exc:
+                report["message"] = str(exc)
+                return report
 
     try:
         targets = cdp_http_json(port, "/json/list", timeout=3.0)
@@ -240,6 +239,7 @@ def run_handoff(
     port = int(conf["port"])
     profile_dir = Path(str(conf["profile_dir"]))
     data_dir = Path(str(conf["data_dir"]))
+    verify_profile = bool(conf.get("verify_cdp_profile", True))
     eff_mode = (mode or str(conf.get("mode", "task"))).strip().lower()
     raw_model = (model or str(conf.get("model", "Neon"))).strip()
     if raw_model.lower() in ("", "auto", "default") and role in ROLE_DEFAULT_MODELS:
@@ -251,15 +251,18 @@ def run_handoff(
     focus_steal = bool(conf.get("focus_steal", False))
     notify = bool(conf.get("notify_on_human_gate", True))
     max_attach_bytes = int(conf.get("max_attach_bytes", 15 * 1024 * 1024))
+    max_inline_bytes = int(conf.get("max_inline_bytes", 45 * 1024))
 
     roots = list(allowed_roots) if allowed_roots is not None else load_allowed_roots_from_env()
     skey = resolve_session_key(explicit_session=session_key, task_id=task_id or None, role=role)
     is_independent = role in INDEPENDENT_ROLES
     eff_force_new = is_independent if force_new_tab is None else force_new_tab
 
+    # Fail-closed validation on --out-file (rejects symlinks, sensitive/shell paths, and missing/escaped roots)
+    safe_out_file: Optional[Path] = None
     if out_file is not None:
         try:
-            _validate_out_file(out_file, roots)
+            safe_out_file = validate_output_file(out_file, allowed_roots=roots, require_roots=True)
         except SecurityError as exc:
             return HandoffResult(
                 ok=False,
@@ -272,7 +275,7 @@ def run_handoff(
                 elapsed_sec=round(time.monotonic() - t0, 2),
             )
 
-    # Validate explicit input files before reading them
+    # Validate explicit input files before reading them (fail-closed if no allowed_roots configured!)
     pre_read_paths: List[Path] = []
     for maybe_p in (spec_file, playbook_file, statement_file, proof_file):
         if maybe_p is not None:
@@ -280,16 +283,16 @@ def run_handoff(
     if submission_dir is not None:
         for fname in ("claim.json", "README.md", "run.py"):
             cand = submission_dir / fname
-            if cand.exists():
+            if cand.exists() or cand.is_symlink():
                 pre_read_paths.append(cand)
     try:
         for p in pre_read_paths:
             _, pre_findings = validate_outbound_file(
                 p,
-                allowed_roots=roots or None,
+                allowed_roots=roots,
+                require_roots=True,
                 max_bytes=max_attach_bytes,
                 scan_contents=True,
-                redact=False,
             )
             if pre_findings and not redact:
                 return HandoffResult(
@@ -298,7 +301,7 @@ def run_handoff(
                     session_key=skey,
                     role=role,
                     task_id=task_id,
-                    error="Pre-flight secret scanner blocked outbound file(s). Re-run with --redact only if intentional.",
+                    error="Pre-flight secret scanner blocked outbound file(s). Remove secrets or pass --redact for inline text only.",
                     findings=pre_findings,
                     elapsed_sec=round(time.monotonic() - t0, 2),
                 )
@@ -324,6 +327,7 @@ def run_handoff(
         proof_file=proof_file,
         notes=notes,
         custom_prompt=prompt,
+        inline_max_chars=max_inline_bytes,
     )
     if not built_prompt:
         return HandoffResult(
@@ -342,10 +346,11 @@ def run_handoff(
     all_attachments: List[Path] = list(role_attachments) + list(attach_files)
 
     try:
-        sanitized_prompt, validated_attachments, findings = scan_outbound_bundle(
+        sanitized_prompt, validated_attachments, prompt_findings, attachment_findings = scan_outbound_bundle(
             prompt=built_prompt,
             attach_paths=all_attachments,
-            allowed_roots=roots or None,
+            allowed_roots=roots,
+            require_roots=True,
             max_attach_bytes=max_attach_bytes,
             redact=redact,
         )
@@ -361,7 +366,24 @@ def run_handoff(
             elapsed_sec=round(time.monotonic() - t0, 2),
         )
 
-    if findings and not redact:
+    # CRITICAL: Attached files are never rewritten on disk, so secrets in ANY attachment
+    # (including oversized files auto-attached by build_role_prompt) ALWAYS fail closed even with --redact!
+    if attachment_findings:
+        return HandoffResult(
+            ok=False,
+            exit_code=EXIT_SECRET_BLOCKED,
+            session_key=skey,
+            role=role,
+            task_id=task_id,
+            error=(
+                "Pre-flight secret scanner blocked secret(s) inside attached file(s). "
+                "--redact only redacts inline prompt text and never uploads unredacted files."
+            ),
+            findings=attachment_findings + prompt_findings,
+            elapsed_sec=round(time.monotonic() - t0, 2),
+        )
+
+    if prompt_findings and not redact:
         return HandoffResult(
             ok=False,
             exit_code=EXIT_SECRET_BLOCKED,
@@ -369,12 +391,17 @@ def run_handoff(
             role=role,
             task_id=task_id,
             error="Pre-flight secret scanner blocked outbound payload. Remove secrets/leases or pass --redact.",
-            findings=findings,
+            findings=prompt_findings,
             elapsed_sec=round(time.monotonic() - t0, 2),
         )
 
     try:
-        ensure_isolated_chrome(port, profile_dir, auto_launch=auto_launch)
+        ensure_isolated_chrome(
+            port,
+            profile_dir,
+            auto_launch=auto_launch,
+            verify_profile=verify_profile,
+        )
     except CDPError as exc:
         return HandoffResult(
             ok=False,
@@ -387,247 +414,250 @@ def run_handoff(
         )
 
     store = _sessions_store(conf)
-    existing = None if eff_force_new else store.get(skey)
-    round_num = 1 if (existing is None or eff_force_new) else int(existing.get("round", 0)) + 1
 
-    try:
-        target, is_new_conv, expected_url = open_or_reuse_tab(
-            port,
-            existing,
-            force_new=eff_force_new,
-        )
-        tab_id = str(target.get("id") or "")
-        ws_url = str(target.get("webSocketDebuggerUrl") or "")
-        if not ws_url:
-            raise CDPError("Opened Gemini tab has no webSocketDebuggerUrl")
+    # Hold per-session POSIX flock across the entire browser interaction so concurrent CLI/MCP
+    # calls targeting the same session_key never race or interleave in the same tab.
+    with SessionExecutionLock(data_dir / "locks", skey):
+        existing = None if eff_force_new else store.get(skey)
+        round_num = 1 if (existing is None or eff_force_new) else int(existing.get("round", 0)) + 1
 
-        with CDPSession(ws_url, timeout=30.0) as cdp:
-            with contextlib.suppress(CDPError):
-                cdp.call("Page.enable")
-            cdp.set_focus_emulation(True)
+        try:
+            target, is_new_conv, expected_url = open_or_reuse_tab(
+                port,
+                existing,
+                force_new=eff_force_new,
+            )
+            tab_id = str(target.get("id") or "")
+            ws_url = str(target.get("webSocketDebuggerUrl") or "")
+            if not ws_url:
+                raise CDPError("Opened Gemini tab has no webSocketDebuggerUrl")
 
-            state = wait_for_composer(cdp, DEFAULT_SELECTORS, timeout=35.0, expected_url=expected_url)
-            if is_stuck_stop_state(state):
-                recover_stuck_stop_state(cdp, DEFAULT_SELECTORS, expected_url=expected_url)
-                state = inspect_page_state(cdp, DEFAULT_SELECTORS)
+            with CDPSession(ws_url, timeout=30.0) as cdp:
+                with contextlib.suppress(CDPError):
+                    cdp.call("Page.enable")
+                cdp.set_focus_emulation(True)
 
-            if is_new_conv or apply_settings:
-                if eff_mode in ("chat", "task"):
-                    switch_gemini_mode(cdp, DEFAULT_SELECTORS, eff_mode, wait_timeout=3.0)
-                if eff_model and eff_model.lower() not in ("auto", "default", "none", "keep"):
-                    switch_gemini_model(cdp, DEFAULT_SELECTORS, eff_model, wait_timeout=5.0)
-                if eff_mode == "chat" and eff_thinking and eff_thinking.lower() not in ("auto", "default", "none", "keep"):
-                    switch_thinking_level(cdp, DEFAULT_SELECTORS, eff_thinking)
-                if tool_pill and tool_pill.lower() not in ("none", "auto"):
-                    toggle_composer_tool(cdp, tool_pill)
+                state = wait_for_composer(cdp, DEFAULT_SELECTORS, timeout=35.0, expected_url=expected_url)
+                if is_stuck_stop_state(state):
+                    recover_stuck_stop_state(cdp, DEFAULT_SELECTORS, expected_url=expected_url)
+                    state = inspect_page_state(cdp, DEFAULT_SELECTORS)
 
-            for att_path in validated_attachments:
-                ok_up = upload_attachment_via_cdp(cdp, DEFAULT_SELECTORS, att_path, timeout=20.0)
-                if not ok_up:
-                    raise CDPError(f"Failed to upload attachment '{att_path.name}' to Gemini Web.")
+                if is_new_conv or apply_settings:
+                    if eff_mode in ("chat", "task"):
+                        switch_gemini_mode(cdp, DEFAULT_SELECTORS, eff_mode, wait_timeout=3.0)
+                    if eff_model and eff_model.lower() not in ("auto", "default", "none", "keep"):
+                        switch_gemini_model(cdp, DEFAULT_SELECTORS, eff_model, wait_timeout=5.0)
+                    if eff_mode == "chat" and eff_thinking and eff_thinking.lower() not in ("auto", "default", "none", "keep"):
+                        switch_thinking_level(cdp, DEFAULT_SELECTORS, eff_thinking)
+                    if tool_pill and tool_pill.lower() not in ("none", "auto"):
+                        toggle_composer_tool(cdp, tool_pill)
 
-            pre_state = inspect_page_state(cdp, DEFAULT_SELECTORS)
-            baseline_count = int(pre_state.get("responseCount", 0))
-            baseline_last = str(pre_state.get("lastResponse") or "")
-            active_model = str(pre_state.get("activeModel") or eff_model)
+                for att_path in validated_attachments:
+                    ok_up = upload_attachment_via_cdp(cdp, DEFAULT_SELECTORS, att_path, timeout=20.0)
+                    if not ok_up:
+                        raise CDPError(f"Failed to upload attachment '{att_path.name}' to Gemini Web.")
 
-            submit_prompt(
-                cdp,
-                DEFAULT_SELECTORS,
-                sanitized_prompt,
-                focus_steal=focus_steal,
+                pre_state = inspect_page_state(cdp, DEFAULT_SELECTORS)
+                baseline_count = int(pre_state.get("responseCount", 0))
+                baseline_last = str(pre_state.get("lastResponse") or "")
+                active_model = str(pre_state.get("activeModel") or eff_model)
+
+                submit_prompt(
+                    cdp,
+                    DEFAULT_SELECTORS,
+                    sanitized_prompt,
+                    focus_steal=focus_steal,
+                )
+
+                cur_href = str(inspect_page_state(cdp, DEFAULT_SELECTORS).get("href") or expected_url or GEMINI_APP_URL)
+                store.upsert(
+                    skey,
+                    {
+                        "tab_id": tab_id,
+                        "thread_url": cur_href,
+                        "round": round_num,
+                        "role": role,
+                        "task_id": task_id,
+                        "active_model": active_model,
+                        "status": "generating",
+                    },
+                )
+
+                def _reconnect() -> Optional[CDPSession]:
+                    new_ws = find_bound_tab_ws_url(port, tab_id, cur_href)
+                    if not new_ws:
+                        return None
+                    try:
+                        return CDPSession(new_ws, timeout=30.0)
+                    except CDPError:
+                        return None
+
+                poll_res = poll_for_response(
+                    cdp,
+                    DEFAULT_SELECTORS,
+                    baseline_count=baseline_count,
+                    baseline_last_text=baseline_last,
+                    mode=eff_mode,
+                    timeout_sec=eff_timeout,
+                    poll_interval=poll_interval,
+                    reconnect_fn=_reconnect,
+                )
+
+        except HumanGateError as gate:
+            if notify:
+                notify_macos("Gemini Handoff", str(gate))
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_AUTH_OR_CAPTCHA,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                reply=gate.partial_reply,
+                thread_url=gate.href,
+                error=str(gate),
+                human_gate=gate.kind,
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+        except CDPError as exc:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                error=str(exc),
+                elapsed_sec=round(time.monotonic() - t0, 2),
             )
 
-            cur_href = str(inspect_page_state(cdp, DEFAULT_SELECTORS).get("href") or expected_url or GEMINI_APP_URL)
-            store.upsert(
-                skey,
-                {
-                    "tab_id": tab_id,
-                    "thread_url": cur_href,
-                    "round": round_num,
-                    "role": role,
-                    "task_id": task_id,
-                    "active_model": active_model,
-                    "status": "generating",
-                },
+        log_dir = data_dir / "logs" / safe_slug(skey) / f"r{round_num:02d}"
+        ensure_private_dir(log_dir)
+        write_private_text(log_dir / "prompt.md", sanitized_prompt)
+
+        final_href = poll_res.href or GEMINI_APP_URL
+        prune_duplicate_zombie_tabs(port, final_href, tab_id)
+
+        if poll_res.captcha_detected or poll_res.signed_out:
+            msg = (
+                f"CAPTCHA detected ({poll_res.captcha_detected})"
+                if poll_res.captcha_detected
+                else "Gemini session signed out mid-run"
+            )
+            if notify:
+                notify_macos("Gemini Handoff", msg)
+            store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "human_gate"})
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_AUTH_OR_CAPTCHA,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                reply=poll_res.reply,
+                thread_url=final_href,
+                tab_id=tab_id,
+                round_num=round_num,
+                active_model=active_model,
+                log_dir=str(log_dir),
+                error=f"{msg}. Resolve manually in isolated Chrome ({profile_dir}) and re-run.",
+                human_gate="captcha" if poll_res.captcha_detected else "auth",
+                elapsed_sec=round(time.monotonic() - t0, 2),
             )
 
-            def _reconnect() -> Optional[CDPSession]:
-                new_ws = find_bound_tab_ws_url(port, tab_id, cur_href)
-                if not new_ws:
-                    return None
-                try:
-                    return CDPSession(new_ws, timeout=30.0)
-                except CDPError:
-                    return None
-
-            poll_res = poll_for_response(
-                cdp,
-                DEFAULT_SELECTORS,
-                baseline_count=baseline_count,
-                baseline_last_text=baseline_last,
-                mode=eff_mode,
-                timeout_sec=eff_timeout,
-                poll_interval=poll_interval,
-                reconnect_fn=_reconnect,
+        if poll_res.approval_prompt:
+            msg = f"Gemini requested confirmation ('{poll_res.approval_prompt}'). Approve manually in Chrome, then run `collect`."
+            if notify:
+                notify_macos("Gemini Handoff", msg)
+            store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "needs_approval"})
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_NEEDS_APPROVAL,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                reply=poll_res.reply,
+                thread_url=final_href,
+                tab_id=tab_id,
+                round_num=round_num,
+                active_model=active_model,
+                log_dir=str(log_dir),
+                error=msg,
+                human_gate="approval",
+                elapsed_sec=round(time.monotonic() - t0, 2),
             )
 
-    except HumanGateError as gate:
-        if notify:
-            notify_macos("Gemini Handoff", str(gate))
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_AUTH_OR_CAPTCHA,
-            session_key=skey,
-            role=role,
-            task_id=task_id,
-            reply=gate.partial_reply,
-            thread_url=gate.href,
-            error=str(gate),
-            human_gate=gate.kind,
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-    except CDPError as exc:
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_ERROR,
-            session_key=skey,
-            role=role,
-            task_id=task_id,
-            error=str(exc),
-            elapsed_sec=round(time.monotonic() - t0, 2),
+        if poll_res.quota_banner and not poll_res.reply:
+            store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "quota_limit"})
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_QUOTA_LIMIT,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                thread_url=final_href,
+                tab_id=tab_id,
+                round_num=round_num,
+                active_model=active_model,
+                log_dir=str(log_dir),
+                error=f"Gemini Web usage limit reached ({poll_res.quota_banner}). Fall back to host agent or retry later.",
+                human_gate="quota",
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        if poll_res.error_banner and not poll_res.reply:
+            store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "error"})
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=skey,
+                role=role,
+                task_id=task_id,
+                thread_url=final_href,
+                tab_id=tab_id,
+                round_num=round_num,
+                active_model=active_model,
+                log_dir=str(log_dir),
+                error=f"Gemini Web error banner: {poll_res.error_banner}",
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        write_private_text(log_dir / "reply.md", poll_res.reply)
+        out_file_str = ""
+        if safe_out_file is not None:
+            write_private_text(safe_out_file, poll_res.reply + "\n")
+            out_file_str = str(safe_out_file)
+
+        store.upsert(
+            skey,
+            {
+                "tab_id": tab_id,
+                "thread_url": final_href,
+                "round": round_num,
+                "role": role,
+                "task_id": task_id,
+                "active_model": active_model,
+                "status": "completed",
+                "last_reply_chars": len(poll_res.reply),
+            },
         )
 
-    log_dir = data_dir / "logs" / safe_slug(skey) / f"r{round_num:02d}"
-    ensure_private_dir(log_dir)
-    write_private_text(log_dir / "prompt.md", sanitized_prompt)
-
-    final_href = poll_res.href or GEMINI_APP_URL
-    prune_duplicate_zombie_tabs(port, final_href, tab_id)
-
-    if poll_res.captcha_detected or poll_res.signed_out:
-        msg = (
-            f"CAPTCHA detected ({poll_res.captcha_detected})"
-            if poll_res.captcha_detected
-            else "Gemini session signed out mid-run"
-        )
-        if notify:
-            notify_macos("Gemini Handoff", msg)
-        store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "human_gate"})
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_AUTH_OR_CAPTCHA,
+        result = HandoffResult(
+            ok=True,
+            exit_code=EXIT_OK,
             session_key=skey,
             role=role,
             task_id=task_id,
             reply=poll_res.reply,
+            deep_research=poll_res.deep_research,
             thread_url=final_href,
             tab_id=tab_id,
             round_num=round_num,
             active_model=active_model,
-            log_dir=str(log_dir),
-            error=f"{msg}. Resolve manually in isolated Chrome ({profile_dir}) and re-run.",
-            human_gate="captcha" if poll_res.captcha_detected else "auth",
             elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-
-    if poll_res.approval_prompt:
-        msg = f"Gemini requested confirmation ('{poll_res.approval_prompt}'). Approve manually in Chrome, then run `collect`."
-        if notify:
-            notify_macos("Gemini Handoff", msg)
-        store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "needs_approval"})
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_NEEDS_APPROVAL,
-            session_key=skey,
-            role=role,
-            task_id=task_id,
-            reply=poll_res.reply,
-            thread_url=final_href,
-            tab_id=tab_id,
-            round_num=round_num,
-            active_model=active_model,
             log_dir=str(log_dir),
-            error=msg,
-            human_gate="approval",
-            elapsed_sec=round(time.monotonic() - t0, 2),
+            out_file=out_file_str,
+            findings=prompt_findings,
         )
-
-    if poll_res.quota_banner and not poll_res.reply:
-        store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "quota_limit"})
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_QUOTA_LIMIT,
-            session_key=skey,
-            role=role,
-            task_id=task_id,
-            thread_url=final_href,
-            tab_id=tab_id,
-            round_num=round_num,
-            active_model=active_model,
-            log_dir=str(log_dir),
-            error=f"Gemini Web usage limit reached ({poll_res.quota_banner}). Fall back to host agent or retry later.",
-            human_gate="quota",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-
-    if poll_res.error_banner and not poll_res.reply:
-        store.upsert(skey, {"tab_id": tab_id, "thread_url": final_href, "status": "error"})
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_ERROR,
-            session_key=skey,
-            role=role,
-            task_id=task_id,
-            thread_url=final_href,
-            tab_id=tab_id,
-            round_num=round_num,
-            active_model=active_model,
-            log_dir=str(log_dir),
-            error=f"Gemini Web error banner: {poll_res.error_banner}",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-
-    write_private_text(log_dir / "reply.md", poll_res.reply)
-    out_file_str = ""
-    if out_file is not None:
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(poll_res.reply + "\n", encoding="utf-8")
-        out_file_str = str(out_file)
-
-    store.upsert(
-        skey,
-        {
-            "tab_id": tab_id,
-            "thread_url": final_href,
-            "round": round_num,
-            "role": role,
-            "task_id": task_id,
-            "active_model": active_model,
-            "status": "completed",
-            "last_reply_chars": len(poll_res.reply),
-        },
-    )
-
-    result = HandoffResult(
-        ok=True,
-        exit_code=EXIT_OK,
-        session_key=skey,
-        role=role,
-        task_id=task_id,
-        reply=poll_res.reply,
-        deep_research=poll_res.deep_research,
-        thread_url=final_href,
-        tab_id=tab_id,
-        round_num=round_num,
-        active_model=active_model,
-        elapsed_sec=round(time.monotonic() - t0, 2),
-        log_dir=str(log_dir),
-        out_file=out_file_str,
-        findings=findings,
-    )
-    write_private_text(log_dir / "meta.json", json.dumps(result.to_meta_dict(), indent=2) + "\n")
-    return result
+        write_private_text(log_dir / "meta.json", json.dumps(result.to_meta_dict(), indent=2) + "\n")
+        return result
 
 
 def run_collect(
@@ -635,16 +665,18 @@ def run_collect(
     session_key: str,
     timeout_sec: Optional[float] = None,
     out_file: Optional[Path] = None,
+    allowed_roots: Optional[Sequence[Path]] = None,
     cfg: Optional[Dict[str, Any]] = None,
     poll_interval: float = 2.0,
 ) -> HandoffResult:
     """Collect a finished or still-generating Gemini Web response without re-sending."""
     t0 = time.monotonic()
     conf = dict(cfg or load_user_config())
-    roots = load_allowed_roots_from_env()
+    roots = list(allowed_roots) if allowed_roots is not None else load_allowed_roots_from_env()
+    safe_out_file: Optional[Path] = None
     if out_file is not None:
         try:
-            _validate_out_file(out_file, roots)
+            safe_out_file = validate_output_file(out_file, allowed_roots=roots, require_roots=True)
         except SecurityError as exc:
             return HandoffResult(
                 ok=False,
@@ -654,87 +686,104 @@ def run_collect(
                 findings=[str(exc)],
                 elapsed_sec=round(time.monotonic() - t0, 2),
             )
+
     port = int(conf["port"])
+    profile_dir = Path(str(conf["profile_dir"]))
+    data_dir = Path(str(conf["data_dir"]))
+    verify_profile = bool(conf.get("verify_cdp_profile", True))
     eff_timeout = float(timeout_sec if timeout_sec is not None else conf.get("timeout", 900.0))
-    store = _sessions_store(conf)
-    rec = store.get(session_key)
-    if not rec:
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_ERROR,
-            session_key=session_key,
-            error=f"No saved session found for '{session_key}'.",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
 
-    tab_id = str(rec.get("tab_id") or "")
-    thread_url = str(rec.get("thread_url") or "")
-    ws_url = find_bound_tab_ws_url(port, tab_id, thread_url)
-    if not ws_url:
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_ERROR,
-            session_key=session_key,
-            thread_url=thread_url,
-            error=f"Could not locate bound Chrome tab for session '{session_key}' on port {port}.",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-
-    try:
-        with CDPSession(ws_url, timeout=30.0) as cdp:
-            cdp.set_focus_emulation(True)
-            poll_res = poll_for_response(
-                cdp,
-                DEFAULT_SELECTORS,
-                baseline_count=0,
-                baseline_last_text="",
-                mode=str(conf.get("mode", "task")),
-                timeout_sec=eff_timeout,
-                poll_interval=poll_interval,
+    if verify_profile:
+        try:
+            verify_cdp_profile(port, profile_dir)
+        except CDPError as exc:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=session_key,
+                error=str(exc),
+                elapsed_sec=round(time.monotonic() - t0, 2),
             )
-    except CDPError as exc:
+
+    store = _sessions_store(conf)
+    with SessionExecutionLock(data_dir / "locks", session_key):
+        rec = store.get(session_key)
+        if not rec:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=session_key,
+                error=f"No saved session found for '{session_key}'.",
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        tab_id = str(rec.get("tab_id") or "")
+        thread_url = str(rec.get("thread_url") or "")
+        ws_url = find_bound_tab_ws_url(port, tab_id, thread_url)
+        if not ws_url:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=session_key,
+                thread_url=thread_url,
+                error=f"Could not locate bound Chrome tab for session '{session_key}' on port {port}.",
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        try:
+            with CDPSession(ws_url, timeout=30.0) as cdp:
+                cdp.set_focus_emulation(True)
+                poll_res = poll_for_response(
+                    cdp,
+                    DEFAULT_SELECTORS,
+                    baseline_count=0,
+                    baseline_last_text="",
+                    mode=str(conf.get("mode", "task")),
+                    timeout_sec=eff_timeout,
+                    poll_interval=poll_interval,
+                )
+        except CDPError as exc:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_ERROR,
+                session_key=session_key,
+                thread_url=thread_url,
+                error=str(exc),
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        if poll_res.captcha_detected or poll_res.signed_out:
+            return HandoffResult(
+                ok=False,
+                exit_code=EXIT_AUTH_OR_CAPTCHA,
+                session_key=session_key,
+                thread_url=poll_res.href,
+                error="Sign-in or CAPTCHA required in isolated Chrome.",
+                human_gate="captcha" if poll_res.captcha_detected else "auth",
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
+
+        out_file_str = ""
+        if safe_out_file is not None and poll_res.reply:
+            write_private_text(safe_out_file, poll_res.reply + "\n")
+            out_file_str = str(safe_out_file)
+
+        store.upsert(session_key, {"thread_url": poll_res.href or thread_url, "status": "completed"})
         return HandoffResult(
-            ok=False,
-            exit_code=EXIT_ERROR,
+            ok=True,
+            exit_code=EXIT_OK,
             session_key=session_key,
-            thread_url=thread_url,
-            error=str(exc),
+            role=str(rec.get("role") or "custom"),
+            task_id=str(rec.get("task_id") or ""),
+            reply=poll_res.reply,
+            deep_research=poll_res.deep_research,
+            thread_url=poll_res.href or thread_url,
+            tab_id=tab_id,
+            round_num=int(rec.get("round") or 0),
+            active_model=str(rec.get("active_model") or ""),
+            out_file=out_file_str,
             elapsed_sec=round(time.monotonic() - t0, 2),
         )
-
-    if poll_res.captcha_detected or poll_res.signed_out:
-        return HandoffResult(
-            ok=False,
-            exit_code=EXIT_AUTH_OR_CAPTCHA,
-            session_key=session_key,
-            thread_url=poll_res.href,
-            error="Sign-in or CAPTCHA required in isolated Chrome.",
-            human_gate="captcha" if poll_res.captcha_detected else "auth",
-            elapsed_sec=round(time.monotonic() - t0, 2),
-        )
-
-    out_file_str = ""
-    if out_file is not None and poll_res.reply:
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(poll_res.reply + "\n", encoding="utf-8")
-        out_file_str = str(out_file)
-
-    store.upsert(session_key, {"thread_url": poll_res.href or thread_url, "status": "completed"})
-    return HandoffResult(
-        ok=True,
-        exit_code=EXIT_OK,
-        session_key=session_key,
-        role=str(rec.get("role") or "custom"),
-        task_id=str(rec.get("task_id") or ""),
-        reply=poll_res.reply,
-        deep_research=poll_res.deep_research,
-        thread_url=poll_res.href or thread_url,
-        tab_id=tab_id,
-        round_num=int(rec.get("round") or 0),
-        active_model=str(rec.get("active_model") or ""),
-        out_file=out_file_str,
-        elapsed_sec=round(time.monotonic() - t0, 2),
-    )
 
 
 def list_sessions(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

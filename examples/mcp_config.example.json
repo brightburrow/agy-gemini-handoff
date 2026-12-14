@@ -3,7 +3,9 @@
     "agy-gemini-handoff": {
       "command": "python3",
       "args": [
-        "/path/to/agy-gemini-handoff/scripts/gemini_handoff_mcp.py"
+        "/path/to/agy-gemini-handoff/scripts/gemini_handoff_mcp.py",
+        "--allowed-root",
+        "/path/to/your/workspace"
       ],
       "env": {
         "AGY_GEMINI_PORT": "9223",

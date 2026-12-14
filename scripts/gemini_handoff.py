@@ -153,6 +153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     col.add_argument("--session", required=True, help="Session key to collect from")
     col.add_argument("--timeout", type=float, default=None)
     col.add_argument("--out-file", type=Path, default=None)
+    col.add_argument("--allowed-root", type=Path, action="append", default=[], help="Allowlisted root(s) for --out-file")
     _add_common_cdp_args(col)
 
     # sessions
@@ -209,6 +210,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             session_key=args.session,
             timeout_sec=args.timeout,
             out_file=args.out_file,
+            allowed_roots=args.allowed_root or None,
             cfg=cfg,
         )
         return _emit_result(res, as_json=bool(args.json))

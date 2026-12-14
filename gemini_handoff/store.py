@@ -127,3 +127,33 @@ def resolve_session_key(
 def safe_slug(session_key: str) -> str:
     """Convert a session key into a filesystem-safe slug."""
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", session_key).strip("_")[:80] or "default"
+
+
+class SessionExecutionLock:
+    """Per-session-key POSIX flock preventing concurrent CLI/MCP calls from racing on one tab."""
+
+    def __init__(self, locks_dir: Path, session_key: str) -> None:
+        ensure_private_dir(locks_dir)
+        self._lock_path = locks_dir / f"{safe_slug(session_key)}.lock"
+        self._fd: Optional[int] = None
+
+    def __enter__(self) -> SessionExecutionLock:
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self._fd is not None:
+            try:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None

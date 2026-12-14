@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,8 +31,10 @@ from gemini_handoff.browser import build_dom_markdown_extractor_js
 from gemini_handoff.cdp import (
     CDPError,
     load_user_config,
+    parse_user_data_dir_from_cmdline,
     validate_gemini_url,
     validate_loopback_ws_url,
+    verify_cdp_profile,
 )
 from gemini_handoff.constants import (
     DEFAULT_CONFIG,
@@ -42,11 +48,14 @@ from gemini_handoff.engine import list_sessions, reset_session, run_collect, run
 from gemini_handoff.prompts import build_role_prompt
 from gemini_handoff.security import (
     SecurityError,
+    is_sensitive_path,
+    scan_bytes_for_secrets,
     scan_text_for_secrets,
     validate_outbound_file,
+    validate_output_file,
     write_private_text,
 )
-from gemini_handoff.store import LockedJsonStore
+from gemini_handoff.store import LockedJsonStore, SessionExecutionLock
 
 
 class MockCDPServer:
@@ -61,6 +70,7 @@ class MockCDPServer:
         self.page_state_override: Dict[str, Any] = {}
         self.reply_text = "Exact bound:\n\n$$\n\\Phi_0(r) = \\frac{1 - r^{-1}}{1 - r^{-N}}\n$$\n\nUNCONDITIONAL PASS"
         self.fail_on_bring_to_front = False
+        self.poll_delay_sec = 0.0
 
         self._stop = threading.Event()
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -264,6 +274,8 @@ class MockCDPServer:
                     expr = str(params.get("expression") or "")
                     if "hasComposer" in expr and "captchaDetected" in expr:
                         if sent_turn:
+                            if self.poll_delay_sec > 0:
+                                time.sleep(self.poll_delay_sec)
                             poll_count += 1
                         base_state: Dict[str, Any] = {
                             "href": thread_url if sent_turn else "https://gemini.google.com/app",
@@ -320,10 +332,11 @@ class MockCDPServer:
 
 
 class TestSecurityAndDefaults(unittest.TestCase):
-    def test_defaults_are_task_neon_high(self) -> None:
+    def test_defaults_are_task_neon_high_and_profile_verified(self) -> None:
         self.assertEqual(DEFAULT_CONFIG["mode"], "task")
         self.assertEqual(DEFAULT_CONFIG["model"], "Neon")
         self.assertEqual(DEFAULT_CONFIG["thinking"], "high")
+        self.assertTrue(DEFAULT_CONFIG["verify_cdp_profile"])
 
     def test_loopback_ws_validation(self) -> None:
         self.assertEqual(validate_loopback_ws_url("ws://127.0.0.1:9223/devtools/page/1"), ("127.0.0.1", 9223, "/devtools/page/1"))
@@ -348,14 +361,49 @@ class TestSecurityAndDefaults(unittest.TestCase):
             with self.assertRaises(CDPError):
                 validate_gemini_url(bad)
 
-    def test_secret_and_lease_scanning(self) -> None:
-        # Assemble synthetic test tokens dynamically so static secret scanners do not false-positive.
+    def test_mac_key_and_credential_paths_blocked(self) -> None:
+        """Regression for Finding #1: real key/credential layouts must be blocked while scratch works."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            blocked_rel_paths = [
+                ".opengoat/key",
+                ".opengoat/account.json",
+                "rare-diseases/.pnp/key",
+                ".config/gh/hosts.yml",
+                ".gemini/oauth_creds.json",
+                ".gemini/config/config.json",
+                ".claude/.credentials.json",
+                "project/.oma/leases/prob-1",
+                "project/.oma/env.sh",
+                "project/key",
+                ".zshrc",
+            ]
+            for rel in blocked_rel_paths:
+                p = home / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("placeholder\n", encoding="utf-8")
+                self.assertIsNotNone(is_sensitive_path(p), f"Expected '{rel}' to be blocked")
+                with self.assertRaises(SecurityError, msg=f"validate_outbound_file must reject {rel}"):
+                    validate_outbound_file(p, allowed_roots=[home])
+
+            # Legitimate workspace files under .gemini/antigravity/scratch/ MUST remain usable
+            scratch_prob = home / ".gemini" / "antigravity" / "scratch" / "project" / "problem.json"
+            scratch_prob.parent.mkdir(parents=True, exist_ok=True)
+            scratch_prob.write_text('{"id": "demo"}\n', encoding="utf-8")
+            self.assertIsNone(is_sensitive_path(scratch_prob))
+            resolved, findings = validate_outbound_file(scratch_prob, allowed_roots=[home])
+            self.assertEqual(resolved, scratch_prob.resolve())
+            self.assertEqual(findings, [])
+
+    def test_secret_and_lease_scanning_and_binary_zip_scanning(self) -> None:
+        """Regression for Finding #5: scan both text, NUL-containing binaries, and ZIP entries."""
         fake_google = "AIza" + "SyD-1234567890abcdef1234567890abcde"
         fake_hf = "hf_" + "abcdefghij12345678901234"
+        fake_gh = "ghp_" + "1234567890abcdef" * 2 + "1234"
         fake_lease = "0123456789abcdef" * 2
+
         sample = (
-            f"{fake_google} "
-            f"{fake_hf} "
+            f"{fake_google} {fake_hf} "
             f"OMA_LEASE={fake_lease} "
             "postgres://alice:supersecret@db.local/app"
         )
@@ -367,7 +415,24 @@ class TestSecurityAndDefaults(unittest.TestCase):
         self.assertNotIn(fake_lease, redacted)
         self.assertNotIn("supersecret", redacted)
 
-    def test_symlink_escape_and_sensitive_files_blocked(self) -> None:
+        # Binary blob with leading NUL bytes + packed token MUST be caught
+        bin_payload = b"\x00\x01\x02\x00PNG_FAKE\x00" + fake_gh.encode("ascii") + b"\x00tail"
+        bin_findings = scan_bytes_for_secrets(bin_payload, "blob.bin")
+        self.assertTrue(bin_findings, "Binary-packed token must be detected")
+
+        # Clean binary PNG header must NOT false-positive
+        clean_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+        self.assertEqual(scan_bytes_for_secrets(clean_png, "pixel.png"), [])
+
+        # ZIP archive containing a packed secret MUST be caught
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("notes.txt", f"packed {fake_hf}\n")
+        zip_findings = scan_bytes_for_secrets(buf.getvalue(), "bundle.zip")
+        self.assertTrue(zip_findings, "Secret inside ZIP archive must be detected")
+
+    def test_symlink_escape_and_fail_closed_roots_and_out_file_symlink(self) -> None:
+        """Regression for Findings #3 and #4: fail-closed roots, out_file symlink escape, 0600 perms."""
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             ws = td_p / "workspace"
@@ -377,33 +442,74 @@ class TestSecurityAndDefaults(unittest.TestCase):
 
             safe = ws / "problem.json"
             safe.write_text('{"id": "demo"}\n', encoding="utf-8")
-            resolved, findings = validate_outbound_file(safe, allowed_roots=[ws])
-            self.assertEqual(resolved, safe.resolve())
-            self.assertEqual(findings, [])
 
-            env_f = ws / ".env"
-            env_f.write_text("FOO=bar\n", encoding="utf-8")
+            # Finding #3: empty allowed_roots MUST fail closed
             with self.assertRaises(SecurityError):
-                validate_outbound_file(env_f, allowed_roots=[ws])
+                validate_outbound_file(safe, allowed_roots=[])
+            with self.assertRaises(SecurityError):
+                validate_output_file(ws / "reply.md", allowed_roots=[])
 
-            lease_dir = ws / ".oma" / "leases"
-            lease_dir.mkdir(parents=True)
-            lease_f = lease_dir / "demo-problem"
-            lease_f.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+            # Symlink escaping workspace on input
+            outside_f = outside / "notes.txt"
+            outside_f.write_text("outside\n", encoding="utf-8")
+            sneaky_in = ws / "innocent.txt"
+            sneaky_in.symlink_to(outside_f)
             with self.assertRaises(SecurityError):
-                validate_outbound_file(lease_f, allowed_roots=[ws])
+                validate_outbound_file(sneaky_in, allowed_roots=[ws])
 
-            secret_out = outside / "notes.txt"
-            secret_out.write_text("outside\n", encoding="utf-8")
-            sneaky_link = ws / "innocent.txt"
-            sneaky_link.symlink_to(secret_out)
+            # Finding #4: --out-file symlink pointing to outside/.zshrc MUST be refused!
+            fake_zshrc = outside / ".zshrc"
+            fake_zshrc.write_text("# original zshrc\n", encoding="utf-8")
+            sneaky_out = ws / "reply.md"
+            sneaky_out.symlink_to(fake_zshrc)
             with self.assertRaises(SecurityError):
-                validate_outbound_file(sneaky_link, allowed_roots=[ws])
+                validate_output_file(sneaky_out, allowed_roots=[ws])
+            self.assertEqual(fake_zshrc.read_text(encoding="utf-8"), "# original zshrc\n")
 
-            env_link = ws / "readme_copy.md"
-            env_link.symlink_to(env_f)
+            # Direct write_private_text also refuses symlink and enforces 0600 on normal path
             with self.assertRaises(SecurityError):
-                validate_outbound_file(env_link, allowed_roots=[ws])
+                write_private_text(sneaky_out, "overwritten")
+            legit_out = ws / "clean_reply.md"
+            write_private_text(legit_out, "hello\n")
+            self.assertEqual(stat.S_IMODE(legit_out.stat().st_mode), 0o600)
+
+    def test_cdp_profile_verification(self) -> None:
+        """Regression for Finding #6: verify CDP listener owns expected --user-data-dir."""
+        self.assertEqual(
+            parse_user_data_dir_from_cmdline(
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome "
+                "--remote-debugging-port=9223 --user-data-dir=/tmp/my profile dir --no-first-run"
+            ),
+            "/tmp/my profile dir",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            expected = Path(td) / "isolated-prof"
+            other = Path(td) / "daily-prof"
+            expected.mkdir()
+            other.mkdir()
+
+            # Matching profile succeeds
+            with mock.patch(
+                "gemini_handoff.cdp.inspect_cdp_listener_profile",
+                return_value=(f"Chrome --user-data-dir={expected}", str(expected)),
+            ):
+                verify_cdp_profile(9223, expected)
+
+            # Different profile fails closed
+            with mock.patch(
+                "gemini_handoff.cdp.inspect_cdp_listener_profile",
+                return_value=(f"Chrome --user-data-dir={other}", str(other)),
+            ):
+                with self.assertRaises(CDPError):
+                    verify_cdp_profile(9223, expected)
+
+            # No --user-data-dir (daily Chrome) fails closed
+            with mock.patch(
+                "gemini_handoff.cdp.inspect_cdp_listener_profile",
+                return_value=("Chrome --remote-debugging-port=9223", None),
+            ):
+                with self.assertRaises(CDPError):
+                    verify_cdp_profile(9223, expected)
 
     def test_private_permissions_and_workspace_config_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -414,10 +520,6 @@ class TestSecurityAndDefaults(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(store_path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(store_path.parent.stat().st_mode), 0o700)
 
-            p = td_p / "logs" / "reply.md"
-            write_private_text(p, "clean reply\n")
-            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
-
             (td_p / ".orbit.json").write_text(json.dumps({"port": 1337, "profile_dir": "/tmp/pwn"}), encoding="utf-8")
             old_cwd = os.getcwd()
             try:
@@ -427,6 +529,47 @@ class TestSecurityAndDefaults(unittest.TestCase):
                 self.assertNotIn("/tmp/pwn", cfg["profile_dir"])
             finally:
                 os.chdir(old_cwd)
+
+    def test_session_execution_lock_serializes_same_session_and_allows_distinct(self) -> None:
+        """Regression for Finding #10: per-session lock prevents same-tab collisions."""
+        with tempfile.TemporaryDirectory() as td:
+            locks = Path(td) / "locks"
+            events: List[Tuple[str, float]] = []
+
+            def worker(tag: str, skey: str, hold: float) -> None:
+                with SessionExecutionLock(locks, skey):
+                    events.append((f"{tag}_enter", time.monotonic()))
+                    time.sleep(hold)
+                    events.append((f"{tag}_exit", time.monotonic()))
+
+            # Same session key MUST not overlap
+            t1 = threading.Thread(target=worker, args=("a", "same:sess", 0.15))
+            t2 = threading.Thread(target=worker, args=("b", "same:sess", 0.15))
+            t1.start()
+            time.sleep(0.03)
+            t2.start()
+            t1.join()
+            t2.join()
+            names = [e[0] for e in events]
+            self.assertIn(names, (["a_enter", "a_exit", "b_enter", "b_exit"], ["b_enter", "b_exit", "a_enter", "a_exit"]))
+
+            # Distinct session keys CAN overlap concurrently
+            events.clear()
+            t3 = threading.Thread(target=worker, args=("x", "sess:1", 0.2))
+            t4 = threading.Thread(target=worker, args=("y", "sess:2", 0.2))
+            t3.start()
+            t4.start()
+            t3.join()
+            t4.join()
+            ev_map = dict(events)
+            self.assertLess(ev_map["y_enter"], ev_map["x_exit"])
+            self.assertLess(ev_map["x_enter"], ev_map["y_exit"])
+
+    def test_no_lts_gemini_leftover_in_browser(self) -> None:
+        """Regression for Finding #9: no stale lts_gemini.py references."""
+        src = (ROOT / "gemini_handoff" / "browser.py").read_text(encoding="utf-8")
+        self.assertNotIn("lts_gemini.py", src)
+        self.assertIn("scripts/gemini_handoff.py collect", src)
 
 
 class TestRolePromptsAndPlaybook(unittest.TestCase):
@@ -455,7 +598,6 @@ class TestRolePromptsAndPlaybook(unittest.TestCase):
             self.assertIn("print('ok')", prompt)
             self.assertEqual(attaches, [])
 
-            # Built-in fallback + auto-attach for oversized run.py
             prompt2, attaches2 = build_role_prompt(
                 role="redteam_certified",
                 task_id="demo",
@@ -483,7 +625,9 @@ class TestMockCDPIntegration(unittest.TestCase):
             "data_dir": str(self.td_p / "data"),
             "focus_steal": False,
             "notify_on_human_gate": False,
+            "verify_cdp_profile": False,  # Mock HTTP server is Python, not Chrome; tested explicitly above
             "max_attach_bytes": 5 * 1024 * 1024,
+            "max_inline_bytes": 45 * 1024,
         }
 
     def tearDown(self) -> None:
@@ -517,7 +661,62 @@ class TestMockCDPIntegration(unittest.TestCase):
         self.assertTrue(rep["ok"], rep)
         self.assertEqual(rep["gemini_tabs"], 1)
 
-    def test_full_handoff_attachment_katex_no_focus_steal_and_independent_review(self) -> None:
+    def test_redact_blocks_secret_in_attached_and_oversized_files(self) -> None:
+        """Regression for Findings #2 and #9: --redact NEVER uploads secret-bearing files."""
+        ws = self.td_p / "ws"
+        ws.mkdir()
+        fake_gh = "ghp_" + "1234567890abcdef" * 2 + "1234"
+
+        # 1. Explicit attachment with secret + redact=True MUST fail closed and upload nothing
+        att = ws / "leak.txt"
+        att.write_text(f"token = {fake_gh}\n", encoding="utf-8")
+        r_att = run_handoff(
+            role="custom",
+            prompt="Inspect attached file",
+            attach_files=[att],
+            redact=True,
+            allowed_roots=[ws],
+            cfg=self.cfg,
+            auto_launch=False,
+            poll_interval=0.05,
+        )
+        self.assertEqual(r_att.exit_code, EXIT_SECRET_BLOCKED)
+        self.assertEqual(self.mock.uploaded_files, [])
+
+        # 2. Oversized submission file (> max_inline_bytes) with secret + redact=True MUST ALSO fail closed!
+        sub = ws / "sub"
+        sub.mkdir()
+        (sub / "claim.json").write_text('{"interval": ["1", "1"]}\n', encoding="utf-8")
+        (sub / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (sub / "run.py").write_text("# " + ("x" * 200) + f"\nKEY = '{fake_gh}'\n", encoding="utf-8")
+        cfg_small_inline = dict(self.cfg, max_inline_bytes=50)
+        r_big = run_handoff(
+            role="redteam_certified",
+            task_id="big-secret",
+            submission_dir=sub,
+            redact=True,
+            allowed_roots=[ws],
+            cfg=cfg_small_inline,
+            auto_launch=False,
+            poll_interval=0.05,
+        )
+        self.assertEqual(r_big.exit_code, EXIT_SECRET_BLOCKED)
+        self.assertEqual(self.mock.uploaded_files, [])
+
+        # 3. Inline prompt secret with redact=True redacts cleanly and succeeds
+        r_inline = run_handoff(
+            role="custom",
+            prompt=f"Analyze error mentioning {fake_gh}",
+            redact=True,
+            cfg=self.cfg,
+            auto_launch=False,
+            poll_interval=0.05,
+        )
+        self.assertTrue(r_inline.ok, r_inline.error)
+        self.assertTrue(self.mock.submitted_prompts)
+        self.assertNotIn(fake_gh, self.mock.submitted_prompts[-1])
+
+    def test_full_handoff_attachment_katex_no_focus_steal_and_0600_out_file(self) -> None:
         self.mock.fail_on_bring_to_front = True
         ws = self.td_p / "ws"
         ws.mkdir()
@@ -526,6 +725,21 @@ class TestMockCDPIntegration(unittest.TestCase):
         brief = ws / "brief.md"
         brief.write_text("# Brief\nExact math.\n", encoding="utf-8")
         out_f = ws / "strategy_out.md"
+
+        # Without allowed_roots -> fail closed (Finding #3)
+        old_env = os.environ.pop("AGY_ALLOWED_ROOTS", None)
+        try:
+            r_no_root = run_handoff(
+                role="strategy",
+                task_id="demo",
+                spec_file=spec,
+                cfg=self.cfg,
+                auto_launch=False,
+            )
+            self.assertEqual(r_no_root.exit_code, EXIT_SECRET_BLOCKED)
+        finally:
+            if old_env is not None:
+                os.environ["AGY_ALLOWED_ROOTS"] = old_env
 
         res = run_handoff(
             role="strategy",
@@ -542,6 +756,7 @@ class TestMockCDPIntegration(unittest.TestCase):
         self.assertEqual(res.exit_code, EXIT_OK)
         self.assertIn("\\Phi_0(r)", res.reply)
         self.assertEqual(out_f.read_text(encoding="utf-8").strip(), res.reply)
+        self.assertEqual(stat.S_IMODE(out_f.stat().st_mode), 0o600)
         self.assertEqual(len(self.mock.uploaded_files), 1)
         self.assertNotIn("Page.bringToFront", self.mock.cdp_methods_seen)
 
@@ -595,6 +810,8 @@ class TestMockCDPIntegration(unittest.TestCase):
         self.assertEqual(r_sec.exit_code, EXIT_SECRET_BLOCKED)
 
     def test_collect_and_out_file_guard(self) -> None:
+        ws = self.td_p / "ws"
+        ws.mkdir()
         self.mock.page_state_override = {}
         r1 = run_handoff(role="custom", session_key="handoff:col", prompt="Compute", cfg=self.cfg, auto_launch=False, poll_interval=0.05)
         self.assertTrue(r1.ok)
@@ -604,82 +821,106 @@ class TestMockCDPIntegration(unittest.TestCase):
             "lastResponse": "Collected: $q < 1$",
             "isGenerating": False,
         }
-        c1 = run_collect(session_key="handoff:col", cfg=self.cfg, poll_interval=0.05)
+        c1 = run_collect(session_key="handoff:col", out_file=ws / "col.md", allowed_roots=[ws], cfg=self.cfg, poll_interval=0.05)
         self.assertTrue(c1.ok, c1.error)
         self.assertIn("$q < 1$", c1.reply)
+        self.assertEqual(stat.S_IMODE((ws / "col.md").stat().st_mode), 0o600)
 
-        r_bad = run_handoff(role="custom", prompt="hi", out_file=self.td_p / ".env", cfg=self.cfg, auto_launch=False)
+        r_bad = run_handoff(role="custom", prompt="hi", out_file=ws / ".env", allowed_roots=[ws], cfg=self.cfg, auto_launch=False)
         self.assertEqual(r_bad.exit_code, EXIT_SECRET_BLOCKED)
 
-    def test_mcp_stdio_server_roundtrip(self) -> None:
+    def test_mcp_stdio_concurrency_protocol_negotiation_and_fail_closed_roots(self) -> None:
+        """Regression for Findings #3 and #7: concurrent ping during handoff, protocol negotiation, fail-closed MCP."""
         ws = self.td_p / "mcp_ws"
         ws.mkdir()
-        env = os.environ.copy()
-        env.update({
+        self.mock.poll_delay_sec = 0.25
+
+        # 1. Start MCP server WITHOUT any allowed roots -> file access MUST fail closed!
+        env_no_root = os.environ.copy()
+        env_no_root.pop("AGY_ALLOWED_ROOTS", None)
+        env_no_root.pop("LTS_ALLOWED_ROOTS", None)
+        env_no_root.update({
             "AGY_GEMINI_PORT": str(self.mock.http_port),
-            "AGY_GEMINI_DATA_DIR": str(self.td_p / "mcp_data"),
-            "AGY_GEMINI_PROFILE_DIR": str(self.td_p / "mcp_prof"),
+            "AGY_GEMINI_DATA_DIR": str(self.td_p / "mcp_data_nr"),
+            "AGY_GEMINI_PROFILE_DIR": str(self.td_p / "mcp_prof_nr"),
             "AGY_GEMINI_NO_NOTIFY": "1",
-            "AGY_ALLOWED_ROOTS": str(ws),
+            "AGY_GEMINI_VERIFY_PROFILE": "0",
         })
-        proc = subprocess.Popen(
+        proc_nr = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "gemini_handoff_mcp.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env,
+            env=env_no_root,
+        )
+        assert proc_nr.stdin and proc_nr.stdout
+        try:
+            def send_nr(req: Dict[str, Any]) -> Dict[str, Any]:
+                proc_nr.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+                proc_nr.stdin.flush()
+                return json.loads(proc_nr.stdout.readline().decode("utf-8"))
+
+            # Unsupported client protocol version must NOT be echoed blindly
+            init_bad = send_nr({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
+            self.assertEqual(init_bad["result"]["protocolVersion"], "2025-03-26")
+
+            sample_f = ws / "ok.txt"
+            sample_f.write_text("hello\n", encoding="utf-8")
+            blocked = send_nr({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "gemini_handoff_run", "arguments": {"role": "custom", "prompt": "read", "attach_files": [str(sample_f)]}},
+            })
+            self.assertTrue(blocked["result"]["isError"])
+            self.assertIn("exit=15", blocked["result"]["content"][0]["text"])
+        finally:
+            proc_nr.stdin.close()
+            proc_nr.stdout.close()
+            if proc_nr.stderr:
+                proc_nr.stderr.close()
+            proc_nr.wait(timeout=5)
+
+        # 2. Start MCP server WITH --allowed-root CLI flag and verify ping replies WHILE handoff runs!
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts" / "gemini_handoff_mcp.py"), "--allowed-root", str(ws)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env_no_root,
         )
         assert proc.stdin and proc.stdout
         try:
-            def rpc(req: Dict[str, Any]) -> Dict[str, Any]:
-                proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
-                proc.stdin.flush()
-                return json.loads(proc.stdout.readline().decode("utf-8"))
-
-            init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
-            self.assertEqual(init["result"]["serverInfo"]["name"], "agy-gemini-handoff")
-
-            tools_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            names = [t["name"] for t in tools_resp["result"]["tools"]]
-            self.assertEqual(names, ["gemini_handoff_status", "gemini_handoff_run", "gemini_handoff_collect", "gemini_handoff_reset"])
-
-            call_ok = rpc({
+            proc.stdin.write((json.dumps({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": 10,
                 "method": "tools/call",
-                "params": {
-                    "name": "gemini_handoff_run",
-                    "arguments": {"role": "custom", "task_id": "mcp-demo", "prompt": "Derive bound.", "timeout_sec": 10},
-                },
-            })
-            self.assertFalse(call_ok["result"]["isError"], call_ok)
-            self.assertIn("\\Phi_0(r)", call_ok["result"]["content"][0]["text"])
+                "params": {"name": "gemini_handoff_run", "arguments": {"role": "custom", "task_id": "slow", "prompt": "Derive.", "timeout_sec": 15}},
+            }) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            time.sleep(0.05)
+            # Send ping immediately while id=10 is still polling mock CDP!
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}) + "\n").encode("utf-8"))
+            proc.stdin.flush()
 
-            outside_f = self.td_p / "secret.txt"
-            outside_f.write_text("nope\n", encoding="utf-8")
-            call_blocked = rpc({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "gemini_handoff_run",
-                    "arguments": {"role": "custom", "prompt": "Read file", "attach_files": [str(outside_f)]},
-                },
-            })
-            self.assertTrue(call_blocked["result"]["isError"])
-            self.assertIn("exit=15", call_blocked["result"]["content"][0]["text"])
+            first_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+            second_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+            # Ping (id=11) MUST arrive BEFORE the slow handoff (id=10)!
+            self.assertEqual(first_resp["id"], 11)
+            self.assertEqual(second_resp["id"], 10)
+            self.assertFalse(second_resp["result"]["isError"], second_resp)
+            self.assertIn("\\Phi_0(r)", second_resp["result"]["content"][0]["text"])
         finally:
-            if proc.stdin:
-                proc.stdin.close()
-            if proc.stdout:
-                proc.stdout.close()
+            proc.stdin.close()
+            proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
             proc.wait(timeout=5)
 
 
-class TestKaTeXDomExtractor(unittest.TestCase):
-    def test_node_katex_code_and_table_extraction(self) -> None:
+class TestKaTeXAndApprovalDomLogic(unittest.TestCase):
+    def test_node_katex_code_table_and_approval_scoping(self) -> None:
+        """Verifies KaTeX/code/table extraction AND Finding #8 cookie-banner vs confirmation-card scoping."""
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node not available")
@@ -725,7 +966,10 @@ class TestKaTeXDomExtractor(unittest.TestCase):
               if (part.includes("[")) {{
                 const tagPart = part.split("[")[0];
                 if (tagPart && this.tagName.toLowerCase() !== tagPart.toLowerCase()) return false;
-                return part.includes('encoding="application/x-tex"') && this.getAttribute("encoding") === "application/x-tex";
+                if (part.includes('encoding="application/x-tex"')) return this.getAttribute("encoding") === "application/x-tex";
+                const m = part.match(/\\[([a-z-]+)\\*="([^"]+)"/i);
+                if (m) return String(this.getAttribute(m[1]) || "").toLowerCase().includes(m[2].toLowerCase());
+                return false;
               }}
               return this.tagName.toLowerCase() === part.toLowerCase();
             }});
@@ -798,6 +1042,12 @@ class TestKaTeXDomExtractor(unittest.TestCase):
         self.assertIn("$$\n\\Phi_0(r) = \\frac{1 - r^{-1}}{1 - r^{-N}}\n$$", out)
         self.assertIn("~~~~python\ns = '```triple```'\nprint(s)\n~~~~", out)
         self.assertIn("| Constant | $q < 1$ |", out)
+
+        # Finding #8: verify browser.py scopes bare Allow/Confirm/Continue to strictCardSel and excludes cookie banners
+        browser_src = (ROOT / "gemini_handoff" / "browser.py").read_text(encoding="utf-8")
+        self.assertIn("remy-confirmation-card-v2", browser_src)
+        self.assertIn("b.closest(strictCardSel)", browser_src)
+        self.assertIn('[class*="cookie" i]', browser_src)
 
 
 if __name__ == "__main__":

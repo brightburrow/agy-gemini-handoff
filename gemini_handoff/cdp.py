@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import struct
@@ -130,6 +131,8 @@ def load_user_config() -> Dict[str, Any]:
         cfg["focus_steal"] = True
     if _first_env("AGY_GEMINI_NO_NOTIFY", "LTS_GEMINI_NO_NOTIFY").lower() in ("1", "true", "yes"):
         cfg["notify_on_human_gate"] = False
+    if _first_env("AGY_GEMINI_VERIFY_PROFILE", "LTS_GEMINI_VERIFY_PROFILE").lower() in ("0", "false", "no"):
+        cfg["verify_cdp_profile"] = False
 
     cfg["port"] = int(cfg.get("port", DEFAULT_CDP_PORT))
     cfg["timeout"] = float(cfg.get("timeout", 900.0))
@@ -419,17 +422,99 @@ def find_chrome_binary() -> Optional[str]:
     return None
 
 
+def parse_user_data_dir_from_cmdline(cmdline: str) -> Optional[str]:
+    """Extract --user-data-dir value from a Chrome process command line."""
+    m = re.search(r'--user-data-dir=(?:"([^"]+)"|\'([^\']+)\'|(.+?)(?=\s+--|\s+https?://|\s*$))', cmdline)
+    if not m:
+        return None
+    val = m.group(1) or m.group(2) or m.group(3) or ""
+    cleaned = val.strip()
+    return cleaned or None
+
+
+def inspect_cdp_listener_profile(port: int) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(cmdline, user_data_dir)`` for the local process listening on TCP ``port``."""
+    pids: List[str] = []
+    lsof_bin = shutil.which("lsof")
+    if lsof_bin:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc = subprocess.run(
+                [lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            pids = [line.strip() for line in proc.stdout.splitlines() if line.strip().isdigit()]
+
+    for pid in pids:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            ps_proc = subprocess.run(
+                ["ps", "-p", pid, "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            cmd = ps_proc.stdout.strip()
+            if cmd:
+                return cmd, parse_user_data_dir_from_cmdline(cmd)
+
+    # Fallback: scan process table for --remote-debugging-port=<port>
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        ps_all = subprocess.run(
+            ["ps", "-ax", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        needle = f"--remote-debugging-port={port}"
+        for line in ps_all.stdout.splitlines():
+            if needle in line:
+                cmd = line.strip()
+                return cmd, parse_user_data_dir_from_cmdline(cmd)
+    return None, None
+
+
+def verify_cdp_profile(port: int, expected_profile_dir: Path) -> None:
+    """Verify the process listening on ``127.0.0.1:<port>`` is Chrome using ``expected_profile_dir``."""
+    cmdline, found_dir = inspect_cdp_listener_profile(port)
+    expected_real = os.path.realpath(str(expected_profile_dir.expanduser()))
+    if not cmdline:
+        raise CDPError(
+            f"Could not verify which browser profile owns CDP port 127.0.0.1:{port}; "
+            f"refusing to drive an unverified listener (expected profile '{expected_real}')."
+        )
+    if not found_dir:
+        raise CDPError(
+            f"Refusing to drive listener on 127.0.0.1:{port}: process has no --user-data-dir "
+            f"(may be your daily browser or another service; expected '{expected_real}')."
+        )
+    found_real = os.path.realpath(os.path.expanduser(found_dir))
+    if found_real != expected_real:
+        raise CDPError(
+            f"Refusing to drive Chrome on 127.0.0.1:{port}: running with profile '{found_real}', "
+            f"expected isolated profile '{expected_real}'."
+        )
+
+
 def ensure_isolated_chrome(
     port: int,
     profile_dir: Path,
     *,
     auto_launch: bool = True,
+    verify_profile: bool = True,
 ) -> Dict[str, Any]:
     """Verify isolated Chrome CDP is listening on 127.0.0.1:<port>, or launch it cleanly."""
     try:
         info = cdp_http_json(port, "/json/version", timeout=2.0)
+        if verify_profile:
+            verify_cdp_profile(port, profile_dir)
         return info if isinstance(info, dict) else {}
-    except CDPError:
+    except CDPError as exc:
+        if "Refusing to drive" in str(exc) or "Could not verify" in str(exc):
+            raise
         if not auto_launch:
             raise
 

@@ -373,7 +373,8 @@ def inspect_page_state(cdp: CDPSession, selectors: Optional[Dict[str, Any]] = No
         }}
       }}
 
-      // Approval prompt detection (Gemini Task confirmation cards — never auto-clicked!)
+      // Approval prompt detection (Gemini Task confirmation cards — never auto-clicked!).
+      // Narrowed to avoid false positives on generic cookie/consent/banner buttons.
       const escapeRe = (s) => s.replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&");
       const matchesKw = (text, kw) => {{
         const t = (text || "").trim().replace(/\\s+/g, " ");
@@ -383,9 +384,17 @@ def inspect_page_state(cdp: CDPSession, selectors: Optional[Dict[str, Any]] = No
       const exactKws = {json.dumps(list(EXACT_APPROVAL_KEYWORDS))};
       const excludedSel = [
         'bard-sidenav', 'side-navigation-content', '[role="navigation"]', 'nav', 'aside',
+        'header', 'footer', '[role="banner"]',
+        '[class*="cookie" i]', '[id*="cookie" i]', '[class*="consent" i]', '[aria-label*="cookie" i]',
         'user-query', '[data-message-author-role="user"]', 'message-content',
         'input-area-v2', '.input-area-container', '.thinking-header', '.spark-thinking-container',
         ...(cfg.thought_containers || [])
+      ].join(", ");
+      const strictCardSel = [
+        'remy-confirmation-card-v2',
+        '[data-test-id*="confirmation" i]',
+        '[data-test-id*="approval" i]',
+        '[role="alertdialog"]'
       ].join(", ");
 
       let approvalPrompt = null;
@@ -398,15 +407,19 @@ def inspect_page_state(cdp: CDPSession, selectors: Optional[Dict[str, Any]] = No
         if (b.closest(excludedSel)) continue;
         const txt = (b.innerText || "").trim();
         const aria = (b.getAttribute("aria-label") || "").trim();
+        // Unambiguous tool-approval phrases work anywhere outside excluded chrome/banners
         for (const kw of (cfg.approval_keywords || [])) {{
+          if (kw.toLowerCase() === "approve") continue;
           if (matchesKw(txt, kw) || matchesKw(aria, kw)) {{
             approvalPrompt = kw;
             break;
           }}
         }}
-        if (!approvalPrompt) {{
+        // Generic single-word labels ("Allow", "Confirm", "Continue", "Approve") only count
+        // inside an explicit confirmation card / alertdialog so cookie banners never abort runs.
+        if (!approvalPrompt && b.closest(strictCardSel)) {{
           const exactLabel = (txt || aria).toLowerCase();
-          for (const kw of exactKws) {{
+          for (const kw of [...exactKws, "Approve"]) {{
             if (exactLabel === kw.toLowerCase()) {{
               approvalPrompt = kw;
               break;
@@ -1436,7 +1449,7 @@ def poll_for_response(
             owned_cdp.close()
 
     still_gen = bool(last_state.get("isGenerating"))
-    hint = " Gemini is still generating — run `lts_gemini.py collect` to harvest when finished." if still_gen else ""
+    hint = " Gemini is still generating — run `scripts/gemini_handoff.py collect` to harvest when finished." if still_gen else ""
     raise CDPError(
         f"Timed out after {int(timeout_sec)}s waiting for Gemini response at {current_href} "
         f"(is_generating={still_gen}, has_partial={bool(last_candidate)}).{hint}"
