@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "agy-gemini-handoff": {
+      "command": "python3",
+      "args": [
+        "/path/to/agy-gemini-handoff/scripts/gemini_handoff_mcp.py"
+      ],
+      "env": {
+        "AGY_GEMINI_PORT": "9223",
+        "AGY_GEMINI_MODE": "task",
+        "AGY_GEMINI_MODEL": "Neon",
+        "AGY_GEMINI_THINKING": "high",
+        "AGY_ALLOWED_ROOTS": "/path/to/your/workspace"
+      }
+    }
+  }
+}
