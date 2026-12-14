@@ -349,18 +349,22 @@ class TestSecurityAndDefaults(unittest.TestCase):
                 validate_gemini_url(bad)
 
     def test_secret_and_lease_scanning(self) -> None:
+        # Assemble synthetic test tokens dynamically so static secret scanners do not false-positive.
+        fake_google = "AIza" + "SyD-1234567890abcdef1234567890abcde"
+        fake_hf = "hf_" + "abcdefghij12345678901234"
+        fake_lease = "0123456789abcdef" * 2
         sample = (
-            "AIzaSyD-1234567890abcdef1234567890abcde "
-            "hf_abcdefghij12345678901234 "
-            "OMA_LEASE=0123456789abcdef0123456789abcdef "
+            f"{fake_google} "
+            f"{fake_hf} "
+            f"OMA_LEASE={fake_lease} "
             "postgres://alice:supersecret@db.local/app"
         )
         _, findings = scan_text_for_secrets(sample, redact=False)
         self.assertGreaterEqual(len(findings), 4)
         redacted, _ = scan_text_for_secrets(sample, redact=True)
-        self.assertNotIn("AIzaSyD", redacted)
-        self.assertNotIn("hf_abcdefghij", redacted)
-        self.assertNotIn("0123456789abcdef0123456789abcdef", redacted)
+        self.assertNotIn(fake_google[:10], redacted)
+        self.assertNotIn(fake_hf[:12], redacted)
+        self.assertNotIn(fake_lease, redacted)
         self.assertNotIn("supersecret", redacted)
 
     def test_symlink_escape_and_sensitive_files_blocked(self) -> None:
@@ -581,9 +585,10 @@ class TestMockCDPIntegration(unittest.TestCase):
         r_quota = run_handoff(role="custom", prompt="Hi", cfg=self.cfg, auto_launch=False, poll_interval=0.05)
         self.assertEqual(r_quota.exit_code, EXIT_QUOTA_LIMIT)
 
+        fake_gh = "ghp_" + "1234567890abcdef" * 2 + "1234"
         r_sec = run_handoff(
             role="custom",
-            prompt="Check token ghp_1234567890abcdef1234567890abcdef1234",
+            prompt=f"Check token {fake_gh}",
             cfg=self.cfg,
             auto_launch=False,
         )
