@@ -32,6 +32,7 @@ from .cdp import (
     find_bound_tab_ws_url,
     find_chrome_binary,
     load_user_config,
+    minimize_chrome_window,
     notify_macos,
     open_or_reuse_tab,
     prune_duplicate_zombie_tabs,
@@ -106,6 +107,7 @@ def run_doctor(
     port = int(conf["port"])
     profile_dir = Path(str(conf["profile_dir"]))
     verify_profile = bool(conf.get("verify_cdp_profile", True))
+    background_launch = not bool(conf.get("focus_steal", False))
     chrome_bin = find_chrome_binary()
     store = _sessions_store(conf)
     sessions = store.list_all()
@@ -129,7 +131,11 @@ def run_doctor(
     if launch:
         try:
             version_info = ensure_isolated_chrome(
-                port, profile_dir, auto_launch=True, verify_profile=verify_profile
+                port,
+                profile_dir,
+                auto_launch=True,
+                verify_profile=verify_profile,
+                background=background_launch,
             )
             report["cdp_listening"] = True
             report["profile_verified"] = verify_profile
@@ -167,8 +173,10 @@ def run_doctor(
     gemini_pages = [p for p in pages if "gemini.google.com" in str(p.get("url", ""))]
     if not gemini_pages and launch:
         with contextlib.suppress(CDPError):
-            created = create_new_tab(port, GEMINI_APP_URL)
+            created = create_new_tab(port, GEMINI_APP_URL, background=background_launch)
             if isinstance(created, dict):
+                if background_launch and not pages:
+                    minimize_chrome_window(port, target_id=str(created.get("id") or ""))
                 time.sleep(1.5)
                 gemini_pages = [created]
     report["gemini_tabs"] = len(gemini_pages)
@@ -401,6 +409,7 @@ def run_handoff(
             profile_dir,
             auto_launch=auto_launch,
             verify_profile=verify_profile,
+            background=not focus_steal,
         )
     except CDPError as exc:
         return HandoffResult(
@@ -426,6 +435,7 @@ def run_handoff(
                 port,
                 existing,
                 force_new=eff_force_new,
+                background=not focus_steal,
             )
             tab_id = str(target.get("id") or "")
             ws_url = str(target.get("webSocketDebuggerUrl") or "")

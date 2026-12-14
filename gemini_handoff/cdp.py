@@ -499,12 +499,56 @@ def verify_cdp_profile(port: int, expected_profile_dir: Path) -> None:
         )
 
 
+def _macos_app_bundle_for_binary(chrome_bin: str) -> Optional[str]:
+    """Return the enclosing `.app` bundle path if ``chrome_bin`` lives inside a macOS app bundle."""
+    resolved = Path(chrome_bin).resolve()
+    for parent in resolved.parents:
+        if parent.suffix == ".app" and parent.is_dir():
+            return str(parent)
+    return None
+
+
+def minimize_chrome_window(port: int, *, target_id: Optional[str] = None) -> bool:
+    """Best-effort minimize the isolated Chrome window over CDP without raising it."""
+    try:
+        version_info = cdp_http_json(port, "/json/version", timeout=2.0)
+        browser_ws = version_info.get("webSocketDebuggerUrl") if isinstance(version_info, dict) else None
+        if not isinstance(browser_ws, str) or not browser_ws:
+            return False
+        tid = (target_id or "").strip()
+        if not tid:
+            raw_targets = cdp_http_json(port, "/json/list", timeout=2.0)
+            pages = [
+                t
+                for t in (raw_targets if isinstance(raw_targets, list) else [])
+                if isinstance(t, dict) and t.get("type") == "page"
+            ]
+            if not pages:
+                return False
+            tid = str(pages[0].get("id") or "").strip()
+        if not tid:
+            return False
+        with CDPSession(browser_ws, timeout=5.0) as browser_cdp:
+            win = browser_cdp.call("Browser.getWindowForTarget", {"targetId": tid})
+            wid = win.get("windowId")
+            if wid is None:
+                return False
+            browser_cdp.call(
+                "Browser.setWindowBounds",
+                {"windowId": wid, "bounds": {"windowState": "minimized"}},
+            )
+            return True
+    except CDPError:
+        return False
+
+
 def ensure_isolated_chrome(
     port: int,
     profile_dir: Path,
     *,
     auto_launch: bool = True,
     verify_profile: bool = True,
+    background: bool = True,
 ) -> Dict[str, Any]:
     """Verify isolated Chrome CDP is listening on 127.0.0.1:<port>, or launch it cleanly."""
     try:
@@ -526,8 +570,7 @@ def ensure_isolated_chrome(
         )
 
     ensure_private_dir(profile_dir)
-    cmd = [
-        chrome_bin,
+    chrome_args = [
         "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile_dir}",
@@ -535,6 +578,13 @@ def ensure_isolated_chrome(
         "--no-default-browser-check",
         GEMINI_APP_URL,
     ]
+    cmd = [chrome_bin, *chrome_args]
+    if background and platform.system() == "Darwin":
+        open_bin = shutil.which("open")
+        app_bundle = _macos_app_bundle_for_binary(chrome_bin)
+        if open_bin and app_bundle:
+            cmd = [open_bin, "-g", "-n", "-a", app_bundle, "--args", *chrome_args]
+
     subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
@@ -548,6 +598,8 @@ def ensure_isolated_chrome(
         time.sleep(0.4)
         try:
             info = cdp_http_json(port, "/json/version", timeout=2.0)
+            if background:
+                minimize_chrome_window(port)
             return info if isinstance(info, dict) else {}
         except CDPError as exc:
             last_err = exc
@@ -559,29 +611,59 @@ def extract_thread_id(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def create_new_tab(port: int, url: str = GEMINI_APP_URL) -> Dict[str, Any]:
-    safe_url = validate_gemini_url(url)
-    encoded = urllib.parse.quote(safe_url, safe=":/?&=#")
-    try:
-        created = cdp_http_json(port, f"/json/new?{encoded}", method="PUT")
-        if isinstance(created, dict) and created.get("webSocketDebuggerUrl"):
-            return created
-    except CDPError:
-        pass
+def _find_target_in_list(port: int, target_id: str, *, wait_sec: float = 1.5) -> Optional[Dict[str, Any]]:
+    deadline = time.monotonic() + wait_sec
+    while True:
+        targets = cdp_http_json(port, "/json/list", timeout=3.0)
+        if isinstance(targets, list):
+            for page in targets:
+                if isinstance(page, dict) and page.get("id") == target_id:
+                    return page
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.08)
 
-    version_info = cdp_http_json(port, "/json/version")
-    browser_ws = version_info.get("webSocketDebuggerUrl") if isinstance(version_info, dict) else None
-    if not isinstance(browser_ws, str) or not browser_ws:
-        raise CDPError("Unable to open new Chrome tab via /json/new or browser WebSocket")
-    with CDPSession(browser_ws) as browser_cdp:
-        res = browser_cdp.call("Target.createTarget", {"url": safe_url})
-        target_id = res.get("targetId")
-    targets = cdp_http_json(port, "/json/list")
-    if isinstance(targets, list):
-        for page in targets:
-            if isinstance(page, dict) and page.get("id") == target_id:
-                return page
-    raise CDPError("Created target via browser CDP, but target was not found in /json/list")
+
+def create_new_tab(
+    port: int,
+    url: str = GEMINI_APP_URL,
+    *,
+    background: bool = True,
+) -> Dict[str, Any]:
+    """Open a new Gemini tab, defaulting to background Target.createTarget so Chrome never steals focus."""
+    safe_url = validate_gemini_url(url)
+
+    # Prefer browser-level CDP Target.createTarget(background=True) because HTTP PUT /json/new
+    # unconditionally creates a foreground tab and raises/un-minimizes Chrome on macOS.
+    try:
+        version_info = cdp_http_json(port, "/json/version", timeout=3.0)
+        browser_ws = version_info.get("webSocketDebuggerUrl") if isinstance(version_info, dict) else None
+        if isinstance(browser_ws, str) and browser_ws:
+            with CDPSession(browser_ws, timeout=10.0) as browser_cdp:
+                params: Dict[str, Any] = {"url": safe_url}
+                if background:
+                    params["background"] = True
+                try:
+                    res = browser_cdp.call("Target.createTarget", params)
+                except CDPError:
+                    if not background:
+                        raise
+                    res = browser_cdp.call("Target.createTarget", {"url": safe_url})
+                target_id = str(res.get("targetId") or "")
+            if target_id:
+                found = _find_target_in_list(port, target_id)
+                if found is not None:
+                    return found
+                raise CDPError(f"Created target {target_id!r} via browser CDP, but target was not found in /json/list")
+    except CDPError as exc:
+        if "was not found in /json/list" in str(exc):
+            raise
+
+    encoded = urllib.parse.quote(safe_url, safe=":/?&=#")
+    created = cdp_http_json(port, f"/json/new?{encoded}", method="PUT")
+    if isinstance(created, dict) and created.get("webSocketDebuggerUrl"):
+        return created
+    raise CDPError("Unable to open new Chrome tab via browser WebSocket Target.createTarget or /json/new")
 
 
 def _is_generic_gemini_title(title: str) -> bool:
@@ -702,10 +784,17 @@ def open_or_reuse_tab(
     *,
     force_new: bool = False,
     reuse_any_gemini: bool = False,
+    background: bool = True,
 ) -> Tuple[Dict[str, Any], bool, Optional[str]]:
     """Return ``(target_dict, is_new_conversation, expected_thread_url)``."""
     raw_targets = cdp_http_json(port, "/json/list")
     pages = [t for t in raw_targets if isinstance(t, dict) and t.get("type") == "page"]
+
+    def _spawn(target_url: str) -> Dict[str, Any]:
+        tab = create_new_tab(port, target_url, background=background)
+        if background and not pages:
+            minimize_chrome_window(port, target_id=str(tab.get("id") or ""))
+        return tab
 
     if not force_new and existing_record:
         saved_tab_id = existing_record.get("tab_id")
@@ -723,7 +812,7 @@ def open_or_reuse_tab(
             for page in pages:
                 if page.get("id") == saved_tab_id and "gemini.google.com" in str(page.get("url", "")):
                     return page, False, saved_url
-            return create_new_tab(port, saved_url), False, saved_url
+            return _spawn(saved_url), False, saved_url
 
     if not force_new and reuse_any_gemini:
         gemini_pages = [p for p in pages if "gemini.google.com" in str(p.get("url", ""))]
@@ -733,4 +822,4 @@ def open_or_reuse_tab(
             )
             return gemini_pages[0], False, None
 
-    return create_new_tab(port, GEMINI_APP_URL), True, None
+    return _spawn(GEMINI_APP_URL), True, None

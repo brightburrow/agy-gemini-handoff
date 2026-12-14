@@ -30,6 +30,8 @@ if str(ROOT) not in sys.path:
 from gemini_handoff.browser import build_dom_markdown_extractor_js
 from gemini_handoff.cdp import (
     CDPError,
+    _macos_app_bundle_for_binary,
+    create_new_tab,
     load_user_config,
     parse_user_data_dir_from_cmdline,
     validate_gemini_url,
@@ -65,6 +67,10 @@ class MockCDPServer:
         self.tabs: Dict[str, Dict[str, Any]] = {}
         self.tab_counter = 0
         self.cdp_methods_seen: List[str] = []
+        self.http_new_calls: int = 0
+        self.create_target_calls: List[Dict[str, Any]] = []
+        self.window_bounds_calls: List[Dict[str, Any]] = []
+        self.reject_background_create_target = False
         self.uploaded_files: List[List[str]] = []
         self.submitted_prompts: List[str] = []
         self.page_state_override: Dict[str, Any] = {}
@@ -112,6 +118,7 @@ class MockCDPServer:
 
             def do_PUT(self) -> None:
                 if self.path.startswith("/json/new?"):
+                    parent.http_new_calls += 1
                     url = self.path.split("/json/new?", 1)[1]
                     tab = parent.add_tab(url=url)
                     self._json(200, tab)
@@ -262,8 +269,24 @@ class MockCDPServer:
                     self._ws_send_text(conn, json.dumps({"id": req_id, "error": {"message": "focus stolen!"}}))
                     continue
 
+                if method == "Target.createTarget":
+                    self.create_target_calls.append(dict(params))
+                    if self.reject_background_create_target and params.get("background"):
+                        self._ws_send_text(
+                            conn, json.dumps({"id": req_id, "error": {"message": "background unsupported"}})
+                        )
+                        continue
+                    tab = self.add_tab(url=str(params.get("url") or "https://gemini.google.com/app"))
+                    self._ws_send_text(conn, json.dumps({"id": req_id, "result": {"targetId": tab["id"]}}))
+                    continue
+
                 result: Dict[str, Any] = {}
-                if method == "DOM.getDocument":
+                if method == "Browser.getWindowForTarget":
+                    result = {"windowId": 101, "bounds": {"windowState": "normal"}}
+                elif method == "Browser.setWindowBounds":
+                    self.window_bounds_calls.append(dict(params))
+                    result = {}
+                elif method == "DOM.getDocument":
                     result = {"root": {"nodeId": 1}}
                 elif method == "DOM.querySelectorAll":
                     result = {"nodeIds": [42]}
@@ -759,6 +782,9 @@ class TestMockCDPIntegration(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(out_f.stat().st_mode), 0o600)
         self.assertEqual(len(self.mock.uploaded_files), 1)
         self.assertNotIn("Page.bringToFront", self.mock.cdp_methods_seen)
+        self.assertEqual(self.mock.http_new_calls, 0, "Background queries must not call foreground PUT /json/new")
+        self.assertTrue(self.mock.create_target_calls)
+        self.assertTrue(all(call.get("background") is True for call in self.mock.create_target_calls))
 
         # Independent review role must open a brand-new tab
         rv = run_handoff(
@@ -778,6 +804,44 @@ class TestMockCDPIntegration(unittest.TestCase):
         self.assertIn("handoff:demo:strategy", sessions)
         self.assertIn("handoff:demo:code_review", sessions)
         self.assertTrue(reset_session("handoff:demo:strategy", self.cfg))
+
+    def test_background_tab_creation_fallback_and_macos_bundle_detection(self) -> None:
+        # 1. Default background=True uses Target.createTarget(background=True) and avoids PUT /json/new
+        tab1 = create_new_tab(self.mock.http_port, "https://gemini.google.com/app", background=True)
+        self.assertTrue(tab1.get("id"))
+        self.assertEqual(self.mock.http_new_calls, 0)
+        self.assertEqual(self.mock.create_target_calls[-1], {"url": "https://gemini.google.com/app", "background": True})
+
+        # 2. If Target.createTarget rejects background=True, fall back cleanly to Target.createTarget without it
+        self.mock.reject_background_create_target = True
+        tab2 = create_new_tab(self.mock.http_port, "https://gemini.google.com/app", background=True)
+        self.assertTrue(tab2.get("id"))
+        self.assertEqual(self.mock.http_new_calls, 0)
+        self.assertEqual(self.mock.create_target_calls[-1], {"url": "https://gemini.google.com/app"})
+
+        # 3. Zero existing pages during open_or_reuse_tab minimizes the newly created window via CDP
+        self.mock.tabs.clear()
+        self.mock.window_bounds_calls.clear()
+        self.mock.reject_background_create_target = False
+        r_min = run_handoff(role="custom", prompt="Hello", cfg=self.cfg, auto_launch=False, poll_interval=0.05)
+        self.assertTrue(r_min.ok, r_min.error)
+        self.assertTrue(
+            any(
+                isinstance(c.get("bounds"), dict) and c["bounds"].get("windowState") == "minimized"
+                for c in self.mock.window_bounds_calls
+            ),
+            f"Expected CDP minimize when spawning first window, got {self.mock.window_bounds_calls}",
+        )
+
+        # 4. macOS .app bundle helper resolves enclosing bundle cleanly
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertEqual(_macos_app_bundle_for_binary(str(fake_bin)), str((Path(td) / "Google Chrome.app").resolve()))
+            plain_bin = Path(td) / "chromium"
+            plain_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertIsNone(_macos_app_bundle_for_binary(str(plain_bin)))
 
     def test_human_gates_fail_fast(self) -> None:
         self.mock.page_state_override = {"captchaDetected": "verify it's you", "hasComposer": False}
